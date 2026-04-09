@@ -12,98 +12,115 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-__all__ = ['LinearAnnealing', 'StepDecay']
+"""Learning rate schedulers for training deep learning models."""
+
+__all__ = ['CosineAnnealingScheduler', 'WarmupCosineScheduler',
+           'ExponentialDecay', 'StepDecay',
+           'ConvexDecay', 'CyclicTriangular', 'PiecewiseConstant']
+
+import math
+from typing import List, Tuple
 
 
-import abc
-from typing import List, Tuple, Union
+class CosineAnnealingScheduler:
+    """Cosine annealing learning rate schedule."""
 
-import jax.numpy as jn
+    def __init__(self, lr_max: float, lr_min: float, T_max: int):
+        self.lr_max = lr_max
+        self.lr_min = lr_min
+        self.T_max = T_max
 
-
-class Scheduler:
-    def __init__(self,
-                 base_lr: float = 1.0):
-        """Constructs an instance for learning rate scheduler.
-
-        Args:
-            base_lr: base learning rate.
-        """
-        self.base_lr = base_lr
-
-    @abc.abstractmethod
-    def multiplier(self, step: float):
-        """Returns learning rate multiplier w.r.t. certain schedule."""
-        raise NotImplementedError
-
-    def __call__(self, step: float):
-        """Returns learning rate or multiplier at certain step.
-
-        Args:
-            step: number of training step. When 0, we use the step counter.
-
-        Returns:
-            learning rate when base_lr is provided; otherwise,
-            only multiplier is returned.
-        """
-        return self.base_lr * self.multiplier(step)
+    def __call__(self, step: int) -> float:
+        return self.lr_min + 0.5 * (self.lr_max - self.lr_min) * (1 + math.cos(math.pi * step / self.T_max))
 
 
-class LinearAnnealing(Scheduler):
-    def __init__(self,
-                 max_step: float,
-                 base_lr: float = 1.0,
-                 is_cycle: bool = True,
-                 min_lr: float = 0.0):
-        """Constructs an instance for linear annealing learning rate scheduler.
+class WarmupCosineScheduler:
+    """Linear warmup followed by cosine annealing decay."""
 
-        Args:
-            max_step: maximum number of train step.
-            base_lr: base learning rate.
-            is_cycle: trigger cyclical learning rate multiplier when step
-                exceeds max_step.
-            min_lr: minimum learning rate at max_step.
-        """
-        super().__init__(base_lr=base_lr)
-        assert base_lr >= min_lr, (
-            'base_lr should be greater than or equal to min_lr.')
-        self.max_step = max_step
-        self.is_cycle = is_cycle
-        self.min_lr_multiplier = min_lr / self.base_lr
+    def __init__(self, lr_max: float, lr_min: float, total_steps: int, warmup_steps: int):
+        self.lr_max = lr_max
+        self.lr_min = lr_min
+        self.total_steps = total_steps
+        self.warmup_steps = warmup_steps
 
-    def multiplier(self, step: float):
-        """Returns linear annealing learning rate multiplier."""
-
-        # If is_cycle, we use the remainder of step; otherwise, we stop update.
-        if self.is_cycle:
-            step = jn.remainder(step, self.max_step)
-        else:
-            step = jn.minimum(step, self.max_step)
-
-        return 1.0 - (step / self.max_step) * (
-            1.0 - self.min_lr_multiplier)
+    def __call__(self, step: int) -> float:
+        if step < self.warmup_steps:
+            return self.lr_max * step / max(1, self.warmup_steps)
+        decay_steps = self.total_steps - self.warmup_steps
+        decay_step = step - self.warmup_steps
+        cosine_decay = 0.5 * (1 + math.cos(math.pi * decay_step / max(1, decay_steps)))
+        return self.lr_min + (self.lr_max - self.lr_min) * cosine_decay
 
 
-class StepDecay(Scheduler):
-    def __init__(self,
-                 step_size: Union[float, List, Tuple],
-                 base_lr: float = 1.0,
-                 gamma: float = 0.1):
-        """Constructs an instance for step decay learning rate scheduler.
+class ExponentialDecay:
+    """Exponential learning rate decay."""
 
-        Args:
-            step_size: number of train steps to reduce learning rate.
-            base_lr: base learning rate.
-            gamma: learning rate decay rate.
-        """
-        super().__init__(base_lr=base_lr)
-        self.gamma = gamma
+    def __init__(self, lr_init: float, decay_rate: float, decay_steps: int):
+        self.lr_init = lr_init
+        self.decay_rate = decay_rate
+        self.decay_steps = decay_steps
+
+    def __call__(self, step: int) -> float:
+        return self.lr_init * (self.decay_rate ** (step / self.decay_steps))
+
+
+class StepDecay:
+    """Step-wise learning rate decay at milestones."""
+
+    def __init__(self, lr_init: float, decay_factor: float, milestones: List[int]):
+        self.lr_init = lr_init
+        self.decay_factor = decay_factor
+        self.milestones = sorted(milestones)
+
+    def __call__(self, step: int) -> float:
+        lr = self.lr_init
+        for m in self.milestones:
+            if step >= m:
+                lr *= self.decay_factor
+            else:
+                break
+        return lr
+
+
+class ConvexDecay:
+    """Linear decay from lr_max to lr_min."""
+
+    def __init__(self, lr_max: float, lr_min: float, total_steps: int):
+        self.lr_max = lr_max
+        self.lr_min = lr_min
+        self.total_steps = total_steps
+
+    def __call__(self, step: int) -> float:
+        t = min(step / max(1, self.total_steps), 1.0)
+        return self.lr_max * (1 - t) + self.lr_min * t
+
+
+class CyclicTriangular:
+    """Cyclic triangular learning rate schedule."""
+
+    def __init__(self, lr_min: float, lr_max: float, step_size: int):
+        self.lr_min = lr_min
+        self.lr_max = lr_max
         self.step_size = step_size
 
-    def multiplier(self, step: float):
-        """Returns step decay learning rate multiplier."""
-        if isinstance(self.step_size, (tuple, list)):
-            exponent = jn.sum(jn.greater_equal(step, jn.array(self.step_size)))
-        else:
-            exponent = step // self.step_size
-        return self.gamma ** exponent
+    def __call__(self, step: int) -> float:
+        cycle = math.floor(1 + step / (2 * self.step_size))
+        x = abs(step / self.step_size - 2 * cycle + 1)
+        return self.lr_min + (self.lr_max - self.lr_min) * max(0, 1 - x)
+
+
+class PiecewiseConstant:
+    """Piecewise constant learning rate schedule."""
+
+    def __init__(self, boundaries_and_scales: List[Tuple[int, float]], lr_init: float):
+        self.boundaries_and_scales = sorted(boundaries_and_scales, key=lambda x: x[0])
+        self.lr_init = lr_init
+
+    def __call__(self, step: int) -> float:
+        lr = self.lr_init
+        for boundary, scale in self.boundaries_and_scales:
+            if step >= boundary:
+                lr = self.lr_init * scale
+            else:
+                break
+        return lr

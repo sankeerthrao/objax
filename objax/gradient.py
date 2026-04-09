@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-__all__ = ['Grad', 'GradValues', 'Hessian', 'Jacobian']
+__all__ = ['Grad', 'GradValues', 'GradientClipping', 'Hessian', 'Jacobian']
 
 import inspect
 from typing import List, Optional, Callable, Tuple, Dict, Union
 
 import jax
+import jax.numpy as jn
 
 from objax.module import Function, Module
 from objax.typing import JaxArray
@@ -202,3 +203,50 @@ class Hessian(_DerivativeBase):
                          f=f,
                          variables=variables,
                          input_argnums=input_argnums)
+
+
+class GradientClipping(Module):
+    """Wraps a GradValues module to clip gradients before they are returned.
+
+    Supports two clipping modes:
+    - max_norm: clips the global norm of all gradients
+    - max_value: clips each gradient element to [-max_value, max_value]
+    """
+
+    def __init__(self, gv: GradValues, max_norm: float = 0.0, max_value: float = 0.0):
+        """Creates a GradientClipping instance.
+
+        Args:
+            gv: a GradValues module whose gradients will be clipped.
+            max_norm: if > 0, clips the global gradient norm to this value.
+            max_value: if > 0, clips each gradient element to [-max_value, max_value].
+        """
+        assert max_norm > 0 or max_value > 0, 'At least one of max_norm or max_value must be positive.'
+        self.__wrapped__ = gv
+        self.max_norm = max_norm
+        self.max_value = max_value
+
+    def vars(self, scope: str = '') -> VarCollection:
+        return self.__wrapped__.vars(scope=scope)
+
+    def __call__(self, *args, **kwargs):
+        """Compute gradients and clip them.
+
+        Returns:
+            A tuple (clipped_gradients, values of f).
+        """
+        grads, values = self.__wrapped__(*args, **kwargs)
+
+        if self.max_norm > 0:
+            global_norm = jn.sqrt(sum(jn.sum(g ** 2) for g in grads))
+            scale = jn.minimum(self.max_norm / jn.maximum(global_norm, 1e-8), 1.0)
+            grads = [g * scale for g in grads]
+
+        if self.max_value > 0:
+            grads = [jn.clip(g, -self.max_value, self.max_value) for g in grads]
+
+        return grads, values
+
+    def __repr__(self):
+        return (f'{class_name(self)}(gv={repr(self.__wrapped__)}, '
+                f'max_norm={self.max_norm}, max_value={self.max_value})')
